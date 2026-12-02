@@ -267,6 +267,7 @@ defmodule PhoenixGenApi.ConfigReceiver do
   defp do_push(raw_config, force?, state, origin_node) do
     with {:ok, config} <- decode_push_config(raw_config),
          :ok <- validate_push_config(config),
+         :ok <- validate_push_nodes_security(config),
          :ok <- validate_push_token(config),
          :ok <- validate_push_admin(),
          :ok <- validate_push_source(config, origin_node),
@@ -329,6 +330,7 @@ defmodule PhoenixGenApi.ConfigReceiver do
             "PushConfig validation failed",
             LogContext.current(
               errors: errors,
+              nodes: config.nodes,
               request_type_count: count,
               request_types: types
             )
@@ -336,6 +338,25 @@ defmodule PhoenixGenApi.ConfigReceiver do
         )
 
         {:error, {:validation_failed, errors}}
+    end
+  end
+
+  defp validate_push_nodes_security(%PushConfig{} = config) do
+    case PushConfig.validate_security(config) do
+      :ok ->
+        :ok
+
+      {:error, {:mfa_not_allowed, _field, mfa} = reason} ->
+        Logger.error(
+          LogContext.line(
+            "ConfigReceiver",
+            :push_mfa_not_allowed,
+            "push rejected: nodes MFA not allowed",
+            LogContext.current(mfa: mfa)
+          )
+        )
+
+        {:error, reason}
     end
   end
 
@@ -375,7 +396,7 @@ defmodule PhoenixGenApi.ConfigReceiver do
             "ConfigReceiver",
             :push_source_rejected,
             "push rejected: origin not listed in pushed nodes",
-            LogContext.current(origin_node: origin_node)
+            LogContext.current(origin_node: origin_node, nodes: nodes)
           )
         )
 
@@ -399,7 +420,7 @@ defmodule PhoenixGenApi.ConfigReceiver do
             "ConfigReceiver",
             :push_source_mismatch,
             "push origin is not listed in pushed nodes (binding disabled)",
-            LogContext.current(origin_node: origin_node)
+            LogContext.current(origin_node: origin_node, nodes: nodes)
           )
         )
 
@@ -418,11 +439,23 @@ defmodule PhoenixGenApi.ConfigReceiver do
 
   defp owner_for(_owners, _service), do: nil
 
-  defp node_listed?(_origin, nodes) when not is_list(nodes), do: false
+  defp node_listed?(_origin, nodes) when not is_list(nodes) and not is_tuple(nodes), do: false
 
-  defp node_listed?(origin, nodes) do
+  defp node_listed?(origin, {_, _, _} = mfa) do
+    case PushConfig.resolve_nodes(mfa) do
+      {:ok, resolved} when is_list(resolved) ->
+        node_listed?(origin, resolved)
+
+      {:error, _} ->
+        false
+    end
+  end
+
+  defp node_listed?(origin, nodes) when is_list(nodes) do
     Enum.any?(nodes, fn node -> to_string(node) == to_string(origin) end)
   end
+
+  defp node_listed?(_origin, _nodes), do: false
 
   defp validate_push_token(%PushConfig{push_token: token}) do
     if Security.valid_push_token?(token) do

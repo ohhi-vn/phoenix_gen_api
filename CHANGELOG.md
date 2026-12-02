@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.25.1]
+
+### Added
+
+- **PushConfig dynamic nodes**: `PushConfig.nodes` now accepts an MFA tuple
+  `{module, function, args}` (e.g. `{ClusterHelper, :get_nodes, [:api_gateway]}`)
+  in addition to a static list of node names, mirroring `FunConfig.nodes` and
+  `ServiceConfig.nodes`. The MFA is executed on the gateway at push time and
+  passed through to `ServiceConfig` for dynamic resolution on every pull.
+- `PhoenixGenApi.Structs.PushConfig.validate_security/1`: runtime security gate
+  for the `nodes` MFA via `Security.validate_mfa/1` (denylist + optional
+  `:mfa_allowlist`), matching the shape of `FunConfig.validate_security/1`.
+- `PhoenixGenApi.Structs.PushConfig.resolve_nodes/1`: resolves a list or MFA
+  node spec to a concrete node list (`{:ok, nodes}` / `{:error, reason}`).
+
+### Changed
+
+- `ConfigPusher.from_service_config/4` accepts a node list or MFA tuple for the
+  `nodes` argument.
+- `ConfigReceiver` validates the `nodes` MFA security before token/admin/source
+  checks, resolves MFA specs when evaluating `:config_source_binding` /
+  `:service_owners` (unresolvable MFA fails closed when binding is enabled),
+  and includes `nodes` in `push_validation_failed` / source-mismatch logs for
+  debuggability.
+
+### Fixed
+
+- Push with a dynamic node spec previously failed with
+  `"nodes must be a non-empty list of atoms or strings"`. MFA tuples such as
+  `{ClusterHelper, :get_nodes, [:api_gateway]}` are now accepted.
+
 ## [2.25.0]
 
 ### Fixed

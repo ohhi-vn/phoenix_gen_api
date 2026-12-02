@@ -7,6 +7,19 @@ defmodule PhoenixGenApi.Structs.PushConfig do
   necessary information to register the service, including function configurations
   and optional pull-based registration details.
 
+  ## Nodes
+
+  The `nodes` field accepts either a static list of node names (atoms or
+  strings) or a dynamic MFA tuple `{module, function, args}` that the gateway
+  resolves at push time (and on every pull when registered for auto-pull):
+
+      nodes: [:"svc@host1", :"svc@host2"]
+      nodes: {ClusterHelper, :get_nodes, [:api]}
+
+  The MFA is executed on the gateway node. It must return a list of node names.
+  This mirrors `FunConfig.nodes` and `ServiceConfig.nodes`, so a single
+  discovery function can be shared across push, pull, and request routing.
+
   ## Version Checking
 
   The `config_version` field represents the version of the entire service
@@ -31,6 +44,7 @@ defmodule PhoenixGenApi.Structs.PushConfig do
       %PushConfig{
         service: "user_service",
         nodes: [:"node1@host", :"node2@host"],
+        # ... or dynamic: nodes: {ClusterHelper, :get_nodes, [:api]},
         config_version: "1.2.3",
         fun_configs: [%FunConfig{...}],
         module: UserService.Api,
@@ -53,7 +67,7 @@ defmodule PhoenixGenApi.Structs.PushConfig do
 
   @type t :: %__MODULE__{
           service: atom() | String.t(),
-          nodes: list(atom() | String.t()),
+          nodes: list(atom() | String.t()) | {module(), atom(), list()},
           config_version: String.t(),
           fun_configs: list(FunConfig.t()),
           module: module() | nil,
@@ -70,7 +84,9 @@ defmodule PhoenixGenApi.Structs.PushConfig do
   defstruct [
     # Service name — used as a key to group function configurations.
     :service,
-    # List of node names (atoms or strings) where this service runs.
+    # List of node names (atoms or strings) where this service runs,
+    # or an MFA tuple `{module, function, args}` resolved dynamically
+    # on the gateway (e.g. `{ClusterHelper, :get_nodes, [:api]}`).
     :nodes,
     # Version of the entire service config, used to detect if server
     # already has this version.
@@ -111,7 +127,9 @@ defmodule PhoenixGenApi.Structs.PushConfig do
   ## Validation Checks
 
   - `service` must not be nil
-  - `nodes` must be a non-empty list of atoms or strings
+  - `nodes` must be a non-empty list of atoms/strings, or an MFA tuple
+    `{module, function, args}` resolving to such a list
+    (e.g. `{ClusterHelper, :get_nodes, [:api]}`)
   - `config_version` must be a non-empty string
   - `fun_configs` must be a non-empty list of `FunConfig` structs
   - All `fun_configs` must have the same service name as the push config
@@ -148,7 +166,8 @@ defmodule PhoenixGenApi.Structs.PushConfig do
   def validate_with_details(config = %__MODULE__{}) do
     validations = [
       {config.service != nil, "service must not be nil"},
-      {valid_nodes?(config.nodes), "nodes must be a non-empty list of atoms or strings"},
+      {valid_nodes?(config.nodes),
+       "nodes must be a non-empty list of atoms or strings, or an MFA tuple {module, function, args}"},
       {valid_config_version?(config.config_version), "config_version must be a non-empty string"},
       {valid_fun_configs?(config.fun_configs),
        "fun_configs must be a non-empty list of FunConfig structs"},
@@ -205,10 +224,111 @@ defmodule PhoenixGenApi.Structs.PushConfig do
 
   def to_service_config(_), do: nil
 
+  @doc """
+  Validates the MFA used in `nodes` (when it is a tuple) against the
+  security allowlist/denylist.
+
+  Returns `:ok` when `nodes` is a plain list (nothing to check) or when the
+  MFA passes `PhoenixGenApi.Security.validate_mfa/1`. Returns
+  `{:error, {:mfa_not_allowed, :nodes, mfa}}` otherwise, matching the shape of
+  `FunConfig.validate_security/1`.
+
+  Structural shape (`{atom, atom, list}`) is checked by
+  `validate_with_details/1`; this is the runtime security gate.
+  """
+  @spec validate_security(t()) :: :ok | {:error, {:mfa_not_allowed, :nodes, term()}}
+  def validate_security(%__MODULE__{nodes: nodes}) when is_list(nodes), do: :ok
+
+  def validate_security(%__MODULE__{nodes: {module, function, args} = mfa})
+      when is_atom(module) and is_atom(function) and is_list(args) do
+    # Reuse the central security gate (denylist + optional allowlist).
+    # Normalize the MFA to a 3-tuple before delegating.
+    case PhoenixGenApi.Security.validate_mfa(mfa) do
+      :ok -> :ok
+      {:error, {:mfa_not_allowed, _}} -> {:error, {:mfa_not_allowed, :nodes, mfa}}
+    end
+  end
+
+  def validate_security(%__MODULE__{nodes: mfa}),
+    do: {:error, {:mfa_not_allowed, :nodes, mfa}}
+
+  @doc """
+  Resolves the `nodes` spec to a concrete node list.
+
+  - A list is filtered through `Shared.validate_nodes/1` (keeps atoms/strings).
+  - An MFA tuple `{module, function, args}` is executed on the calling node
+    (the gateway, when invoked from `ConfigReceiver`) and the result is
+    filtered the same way. Any exception, catch, or non-list return yields
+    `{:error, reason}`.
+
+  Returns `{:ok, nodes}` or `{:error, reason}`.
+  """
+  @spec resolve_nodes(t() | list() | tuple()) :: {:ok, list()} | {:error, term()}
+  def resolve_nodes(%__MODULE__{nodes: nodes}), do: resolve_nodes(nodes)
+
+  def resolve_nodes(nodes) when is_list(nodes) do
+    {:ok, Shared.validate_nodes(nodes)}
+  end
+
+  def resolve_nodes({module, function, args} = mfa)
+      when is_atom(module) and is_atom(function) and is_list(args) do
+    case apply(module, function, args) do
+      nodes when is_list(nodes) ->
+        {:ok, Shared.validate_nodes(nodes)}
+
+      other ->
+        Logger.warning(
+          LogContext.line(
+            "PushConfig",
+            :invalid_mfa_result,
+            "nodes MFA did not return a list",
+            mfa: mfa,
+            result_type: LogContext.type_name(other)
+          )
+        )
+
+        {:error, {:invalid_mfa_result, other}}
+    end
+  rescue
+    error ->
+      Logger.warning(
+        LogContext.line(
+          "PushConfig",
+          :node_resolution_failed,
+          "failed to resolve push nodes via MFA",
+          mfa: mfa,
+          error: Exception.message(error)
+        )
+      )
+
+      {:error, {:node_resolution_failed, Exception.message(error)}}
+  catch
+    kind, value ->
+      Logger.warning(
+        LogContext.line(
+          "PushConfig",
+          :node_resolution_failed,
+          "failed to resolve push nodes via MFA",
+          mfa: mfa,
+          kind: kind,
+          value: value
+        )
+      )
+
+      {:error, {:node_resolution_failed, {kind, value}}}
+  end
+
+  def resolve_nodes(other), do: {:error, {:invalid_nodes, other}}
+
   # Private validation helpers
 
   defp valid_nodes?(nodes) when is_list(nodes) do
     nodes != [] and Enum.all?(nodes, &valid_node?/1)
+  end
+
+  defp valid_nodes?({module, function, args})
+       when is_atom(module) and is_atom(function) and is_list(args) do
+    true
   end
 
   defp valid_nodes?(_), do: false

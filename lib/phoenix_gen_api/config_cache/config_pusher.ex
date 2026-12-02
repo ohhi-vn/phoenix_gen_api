@@ -443,7 +443,9 @@ defmodule PhoenixGenApi.ConfigPusher do
   ## Parameters
 
     - `service` - Service name (string or atom)
-    - `nodes` - List of node names (atoms or strings)
+    - `nodes` - List of node names (atoms or strings), or an MFA tuple
+      `{module, function, args}` resolved dynamically on the gateway
+      (e.g. `{ClusterHelper, :get_nodes, [:api]}`)
     - `fun_configs` - List of `FunConfig` structs
     - `opts` - Options keyword list:
       - `:config_version` - Config version string (**required**)
@@ -474,10 +476,18 @@ defmodule PhoenixGenApi.ConfigPusher do
         version_module: MyApp.GenApi.Supporter,
         version_function: :get_config_version
       )
+
+      # ... or with dynamic node discovery:
+      push_config = ConfigPusher.from_service_config(
+        :my_service,
+        {ClusterHelper, :get_nodes, [:api]},
+        fun_configs,
+        config_version: "1.0.0"
+      )
   """
   @spec from_service_config(
           String.t() | atom(),
-          [atom() | String.t()],
+          [atom() | String.t()] | {module(), atom(), list()},
           [FunConfig.t()],
           keyword()
         ) ::

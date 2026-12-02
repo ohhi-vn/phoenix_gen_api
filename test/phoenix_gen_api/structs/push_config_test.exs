@@ -155,8 +155,14 @@ defmodule PhoenixGenApi.PushConfigTest do
       assert {:error, messages} = PushConfig.validate_with_details(config)
       assert is_list(messages)
       assert "service must not be nil" in messages
-      assert "nodes must be a non-empty list of atoms or strings" in messages
+      assert "nodes must be a non-empty list of atoms or strings, or an MFA tuple {module, function, args}" in messages
       assert "config_version must be a non-empty string" in messages
+    end
+
+    test "accepts an MFA tuple for dynamic node discovery" do
+      config = valid_push_config(nodes: {ClusterHelper, :get_nodes, [:api_gateway]})
+      assert {:ok, _} = PushConfig.validate_with_details(config)
+      assert :ok = PushConfig.validate_security(config)
     end
   end
 

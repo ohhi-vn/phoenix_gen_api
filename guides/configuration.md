@@ -126,6 +126,22 @@ push_config = ConfigPusher.from_service_config(
 ConfigPusher.push_on_startup(:"gateway@host", push_config)
 ```
 
+For dynamic clusters, pass an MFA tuple instead of a static list — it is
+resolved on the gateway at push time (and on every pull when registered for
+auto-pull), mirroring `FunConfig.nodes` / `ServiceConfig.nodes`:
+
+```elixir
+push_config = ConfigPusher.from_service_config(
+  :user_service,
+  {ClusterHelper, :get_nodes, [:api_gateway]},
+  fun_configs,
+  config_version: "1.0.0"
+)
+```
+
+The MFA must return a list of node names. Denylisted modules (e.g. `:os`,
+`:file`) are rejected via `Security.validate_mfa/1`.
+
 Push is idempotent — if `config_version` matches, the push is skipped. Use `force: true` to override.
 
 Verify before pushing:
